@@ -33,7 +33,7 @@ An offline dictation (speech-to-text) and read-aloud (text-to-speech) tool for W
 
 | Tab | What's there |
 |---|---|
-| **General** | Show the status bubble · insert dictated text by Typing or Pasting · **CPU usage** (Full speed / Balanced / Gentle) · dictation model (Fast `base.en` / Accurate `small.en`) |
+| **General** | Show the status bubble · insert dictated text by Typing or Pasting · **CPU usage** (Full speed / Balanced / Gentle) · dictation model (Fast `base.en` / Accurate `small.en` / More accurate `medium.en` / Best `large-v3-turbo`) · **Processor** (Auto = NVIDIA GPU if present / CPU only) · **Install GPU support** |
 | **Recordings** | Transcribe audio files (WAV, M4A, MP3, MP4...) to `.txt` · model for recordings · timestamps · progress and Stop |
 | **History** | Your last 20 dictations with their full text · copy selected (including any edits made in the box) · copy last · clear |
 | **Microphone** | Choose the mic, with a **live sound wave** and a plain verdict ("Hearing you", "Very quiet", "Silent – muted?", "Too loud") so you can check it's the right one · Refresh after plugging in a mic |
@@ -50,7 +50,7 @@ Your choices are saved in `settings.json`.
 After every dictation and every read-aloud, the console window (when started with `run_first_time.bat`) and `dictation_app.log` show a `STATS` line, like tic/toc in MATLAB:
 
 ```
-STATS dictation #3 | spoke 4.2s | transcribe 1.10s (0.26x real-time, base.en) | inserted 12 words / 63 chars in 0.30s | total 1.45s from key release
+STATS dictation #3 | spoke 4.2s | transcribe 1.10s (0.26x real-time, base.en on CPU) | inserted 12 words / 63 chars in 0.30s | total 1.45s from key release
 STATS read-aloud #2 | 72 words / 412 chars in 6 chunk(s) | copy 0.12s | first sound 0.90s after F10 | synth 3.10s for 24.5s of speech (0.13x real-time) | played 24.5s (finished)
 ```
 
@@ -73,6 +73,25 @@ Each version is published on the repository's **Releases** page (right-hand side
 - **Model updates:** the app never goes online by itself.
   - **Options → Tools → Check for model updates now** checks Hugging Face (dictation model), GitHub (voice model) and PyPI (speech engines). It reports what it finds and asks before downloading anything.
   - **Check automatically at startup** (same place) does the same check quietly each time the app starts, and only pops up a message if something new is available. It's off by default.
+
+## NVIDIA GPU (optional)
+
+On a PC with an NVIDIA graphics card, the big models become practical. With *Processor → Auto* (the default) the app uses the card if it can, and the CPU otherwise.
+
+1. **Options → General → Install GPU support** (one-time ~1 GB download, needs internet). It puts NVIDIA's CUDA libraries inside the app's Python, with no admin rights needed.
+2. Quit and restart the helper. The Processor line in Options, the startup log and every STATS line say **"on GPU"**.
+3. Choose **Best (large-v3-turbo)** as the dictation model.
+
+The GPU runs in 8-bit (`int8_float16`), which was about 4× faster than 16-bit on a GTX 1660 Ti and is about the same on RTX cards. If the card or its libraries don't work, the app falls back to the CPU within 90 seconds rather than hanging. Work PCs may block the download; everything still works on the CPU.
+
+**Speed test:** quit the helper, then run `run_benchmark.bat`. It times each stage for every downloaded model on the GPU and CPU using test speech from the read-aloud voice, and saves `benchmark_results.txt`. Whisper always processes a fixed 30-second window, so the "encoder" time is a fixed cost per dictation, however short.
+
+| Model | Size | Best for |
+|---|---|---|
+| `base.en` | ~140 MB | slow CPUs, quick commands |
+| `small.en` | ~480 MB | CPU-only PCs, noisy rooms |
+| `medium.en` | ~1.5 GB | jargon; fast CPU or any GPU |
+| `large-v3-turbo` | ~1.6 GB | most accurate; NVIDIA GPU |
 
 ## Transcribing recordings
 
@@ -110,7 +129,7 @@ Acronyms in capitals are also fixed when dictation spells them out. For example,
 
 ## Engines
 
-- **STT:** [faster-whisper](https://github.com/SYSTRAN/faster-whisper) (CTranslate2) running on the CPU with INT8. It has no PyTorch dependency. Voice-activity detection removes silence, which cuts down on made-up text.
+- **STT:** [faster-whisper](https://github.com/SYSTRAN/faster-whisper) (CTranslate2) running on the CPU with INT8, or on an NVIDIA GPU (int8_float16) when available. It has no PyTorch dependency. Voice-activity detection removes silence, which cuts down on made-up text.
 - **TTS:** [kokoro-onnx](https://github.com/thewh1teagle/kokoro-onnx), a neural voice. It uses the full-precision model (about 325 MB) on ONNX Runtime and bundles its own espeak-ng, so nothing needs to be installed system-wide. The smaller INT8 model is about 6× *slower* on CPUs, so it's only used if the full model can't be downloaded. The first sentence is kept short, so speech starts about a second after you press F10.
 - Both models download once into `.cache/` next to the script. After that, no internet connection is needed.
 
@@ -279,5 +298,6 @@ hook-health thread ──── restarts the keyboard hook if it ever dies
 - **Hotkeys do nothing in some windows:** Windows doesn't let a normal app send keys to programs running *as administrator* (UIPI). Run the target app normally.
 - **Security software:** keyboard hooks and simulated key presses look like a keylogger to some security tools. If the app is blocked, ask IT to allow `pythonw.exe` for this folder.
 - **Clipboard restore is text-only.** If you had an image on the clipboard, it won't be restored after dictating or reading.
-- **Slow transcription:** use *Dictation model → Fast (base.en)*. `small.en` is more accurate but about 3× slower on the CPU.
+- **Slow transcription:** use *Dictation model → Fast (base.en)*. `small.en` is more accurate but about 3× slower on the CPU; `medium.en` and `large-v3-turbo` really want an NVIDIA GPU (see *NVIDIA GPU* above).
+- **Letters missing or swapped:** fixed in 1.14.0. If an app still mangles typed text, switch *Insert dictated text by* to **Pasting**.
 - **Check the log:** `dictation_app.log` next to the script records each step.
