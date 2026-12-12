@@ -117,7 +117,7 @@ import wave
 from pathlib import Path
 
 APP_NAME = "Dictation & Read-Aloud Helper"
-APP_VERSION = "1.14.0"  # bump on every release; see CHANGELOG.md
+APP_VERSION = "1.14.1"  # bump on every release; see CHANGELOG.md
 APP_DIR = Path(__file__).resolve().parent
 CACHE_DIR = APP_DIR / ".cache"
 SETTINGS_FILE = APP_DIR / "settings.json"
@@ -521,7 +521,10 @@ if IS_WINDOWS:
     class _INPUT(ctypes.Structure):
         _fields_ = [("type", wintypes.DWORD), ("u", _INPUTUNION)]
 
-    _SendInput = ctypes.windll.user32.SendInput
+    # A private copy of user32: setting argtypes on the shared ctypes.windll.user32.SendInput
+    # would break pynput (Ctrl+C for read-aloud, Ctrl+V for pasting), which passes its own
+    # INPUT structure to the same function. (Bug in 1.14.0.)
+    _SendInput = ctypes.WinDLL("user32").SendInput
     _SendInput.argtypes = (wintypes.UINT, ctypes.POINTER(_INPUT), ctypes.c_int)
     _SendInput.restype = wintypes.UINT
 
@@ -607,15 +610,20 @@ def copy_selection() -> str:
         saved = clip_get()
         sentinel = f"__dictation_helper_{uuid.uuid4().hex}__"
         clip_set(sentinel)
-        press_combo(keyboard.Key.ctrl, "c")
         text = ""
-        deadline = time.time() + 1.0
-        while time.time() < deadline:
-            time.sleep(0.05)
-            current = clip_get(retries=1)
-            if current is not None and current != sentinel:
-                text = current
+        for attempt in (1, 2):  # some apps miss the first Ctrl+C right after a hotkey
+            press_combo(keyboard.Key.ctrl, "c")
+            deadline = time.time() + (0.6 if attempt == 1 else 1.0)
+            while time.time() < deadline:
+                time.sleep(0.05)
+                current = clip_get(retries=1)
+                if current is not None and current != sentinel:
+                    text = current
+                    break
+            if text:
                 break
+        if not text:
+            log.info("Ctrl+C copied nothing from: %s", foreground_window_title())
         # Restore the user's original clipboard (text formats only).
         clip_set(saved if saved is not None else "")
     if not text.strip() and READ_CLIPBOARD_IF_NO_SELECTION and saved:
@@ -2003,6 +2011,7 @@ class OptionsWindow:
         self._keys_tab(tabs)
         self._history_tab(tabs)
         self._recordings_tab(tabs)
+        self._speedtest_tab(tabs)
         self._tools_tab(tabs)
         self._about_tab(tabs)
         ttk.Button(win, text="Close", command=self.close).pack(anchor="e", padx=10, pady=10)
@@ -2375,6 +2384,30 @@ class OptionsWindow:
             target=app._pin_icon, args=(True,), name="tray-pin", daemon=True).start()
                    ).pack(side="left")
 
+    def _speedtest_tab(self, tabs):
+        tk, ttk, app = self.tk, self.ttk, self.app
+        f = ttk.Frame(tabs, padding=14)
+        tabs.add(f, text="Speed test")
+        ttk.Label(f, wraplength=560, justify="left", text=(
+            "Times each stage of a dictation for every downloaded model, on the graphics "
+            "card and the processor, using test speech from the read-aloud voice. Useful "
+            "if dictation suddenly feels slow. Takes a few minutes; results are also saved "
+            "to benchmark_results.txt.")).pack(anchor="w")
+        row = ttk.Frame(f)
+        row.pack(anchor="w", pady=8)
+        self.bench_run = ttk.Button(row, text="Run speed test", command=app.speedtest.start)
+        self.bench_run.pack(side="left")
+        self.bench_stop = ttk.Button(row, text="Stop", command=app.speedtest.stop.set)
+        self.bench_stop.pack(side="left", padx=8)
+        ttk.Button(row, text="Copy results", command=lambda: threading.Thread(
+            target=lambda: (clip_set(app.speedtest.text()), app.flash("Copied speed test")),
+            daemon=True).start()).pack(side="left")
+        self.bench_text = tk.Text(f, width=86, height=18, wrap="none",
+                                  font=("Consolas", 9), relief="solid", borderwidth=1)
+        self.bench_text.pack(fill="both", expand=True)
+        self.bench_text.insert("1.0", "Not run yet this session.")
+        self.bench_text.configure(state="disabled")
+
     def _about_tab(self, tabs):
         tk, ttk = self.tk, self.ttk
         f = ttk.Frame(tabs, padding=14)
@@ -2417,6 +2450,16 @@ class OptionsWindow:
         self.cancel_btn.configure(state="normal" if self.app.files.busy else "disabled")
         for role, box in self.key_boxes.items():
             box.set(HOTKEY_CHOICES[KEYS[role]][1])
+        running = self.app.speedtest.running
+        self.bench_run.configure(state="disabled" if running else "normal")
+        self.bench_stop.configure(state="normal" if running else "disabled")
+        bench = self.app.speedtest.text()
+        if bench and self.bench_text.get("1.0", "end-1c") != bench:
+            self.bench_text.configure(state="normal")
+            self.bench_text.delete("1.0", "end")
+            self.bench_text.insert("1.0", bench)
+            self.bench_text.see("end")
+            self.bench_text.configure(state="disabled")
         self.v_stats.set(self.app.stats.summary().replace("STATS session | ", "")
                          .replace(" | ", "\n"))
         about = version_report(self.app)
@@ -2613,6 +2656,7 @@ class App:
         self.bubble.enabled = bool(self.settings.show_bubble)
         self._options = None  # the Options window, while open
         self.files = FileTranscriber(self)
+        self.speedtest = SpeedTest(self)
         self._detail = None
         self.paused = False
         self._load_failed = False
@@ -3493,10 +3537,15 @@ def download_models_only() -> int:
     return 0
 
 
-def run_benchmark() -> int:
-    """`python dictation_app_v1.12.py --benchmark`: times each stage of a dictation
-    for every downloaded model on the GPU (and the small models on the CPU), using
-    test speech made with the read-aloud voice. Writes benchmark_results.txt."""
+class BenchmarkStopped(Exception):
+    pass
+
+
+def run_benchmark(report=None, stop=None, tts=None, open_file=True) -> int:
+    """Times each stage of a dictation for every downloaded model on the GPU (and
+    the small models on the CPU), using test speech made with the read-aloud voice.
+    Writes benchmark_results.txt. Used by `--benchmark` (console) and by
+    Options -> Speed test, which passes report/stop/tts."""
     from faster_whisper import WhisperModel
     from faster_whisper.audio import pad_or_trim
     from faster_whisper.vad import VadOptions, get_speech_timestamps
@@ -3504,9 +3553,16 @@ def run_benchmark() -> int:
     lines = []
 
     def out(text=""):
-        print(text, flush=True)
+        if report is not None:
+            report(text)
+        elif sys.stdout is not None:
+            print(text, flush=True)
         lines.append(text)
         log.info("BENCH %s", text)
+
+    def check_stop():
+        if stop is not None and stop.is_set():
+            raise BenchmarkStopped()
 
     def median(values):
         values = sorted(values)
@@ -3515,6 +3571,7 @@ def run_benchmark() -> int:
     def timed(fn, repeats=3):
         results = []
         for _ in range(repeats):
+            check_stop()
             tic = time.perf_counter()
             fn()
             results.append(time.perf_counter() - tic)
@@ -3535,7 +3592,7 @@ def run_benchmark() -> int:
     out()
 
     out("Making test speech with the read-aloud voice...")
-    tts = load_kokoro()
+    tts = tts or load_kokoro()
     clips = {}
     for name, text in (
             ("short", "Please book the meeting room for Thursday afternoon."),
@@ -3569,6 +3626,7 @@ def run_benchmark() -> int:
 
     table = []
     for name, device, compute_type in configs:
+        check_stop()
         where = "GPU" if device == "cuda" else "CPU"
         label = f"{name} {where} {compute_type}"
         out(f"--- {label} ---")
@@ -3608,12 +3666,18 @@ def run_benchmark() -> int:
                 f"short with quick decoding (beam 1) {t_beam1:.2f}")
             t_idle = None
             if device == "cuda":
-                time.sleep(15)  # let the card drop to its idle clocks, like between dictations
+                # let the card drop to its idle clocks, like between dictations
+                if stop is not None and stop.wait(15):
+                    raise BenchmarkStopped()
+                if stop is None:
+                    time.sleep(15)
                 t_idle = timed(lambda: dictate(short), repeats=1)
                 out(f"  short after 15s idle: {t_idle:.2f}")
             out(f"  heard: {text}")
             table.append((label, t_enc, t_short, t_long, t_beam1, t_idle))
             model = None
+        except BenchmarkStopped:
+            raise
         except Exception as exc:
             out(f"  failed: {exc}")
         out()
@@ -3628,12 +3692,55 @@ def run_benchmark() -> int:
     results.write_text("\n".join(lines) + "\n", encoding="utf-8")
     out()
     out(f"Saved to {results}")
-    if IS_WINDOWS:
+    if open_file and IS_WINDOWS:
         try:
             os.startfile(str(results))
         except Exception:
             pass
     return 0
+
+
+class SpeedTest:
+    """Runs run_benchmark() inside the app for Options -> Speed test."""
+
+    def __init__(self, app):
+        self.app = app
+        self.running = False
+        self.stop = threading.Event()
+        self._lines = []
+        self._lock = threading.Lock()
+
+    def start(self):
+        if self.running:
+            return
+        if self.app.tts is None or self.app.stt is None:
+            self.app.notify("Still loading speech models - try again in a moment.")
+            return
+        with self._lock:
+            self._lines = ["Starting... (dictation still works, but slower, until it finishes)"]
+        self.stop.clear()
+        self.running = True
+        threading.Thread(target=self._run, name="speed-test", daemon=True).start()
+
+    def _report(self, text):
+        with self._lock:
+            self._lines.append(text)
+
+    def _run(self):
+        try:
+            run_benchmark(report=self._report, stop=self.stop, tts=self.app.tts, open_file=False)
+            self._report("Done.")
+        except BenchmarkStopped:
+            self._report("Stopped.")
+        except Exception as exc:
+            log.exception("Speed test failed")
+            self._report(f"Speed test failed: {exc}")
+        finally:
+            self.running = False
+
+    def text(self) -> str:
+        with self._lock:
+            return "\n".join(self._lines)
 
 
 def main():
