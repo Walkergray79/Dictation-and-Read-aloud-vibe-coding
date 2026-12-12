@@ -2,6 +2,18 @@
 
 The version number is shown in the tray icon's tooltip and in **About** in the tray menu. About also copies the details to the clipboard, ready to paste into an email or chat.
 
+## 1.14.0
+- **Bigger, more accurate dictation models:** *More accurate (`medium.en`)* and *Best (`large-v3-turbo`)* join Fast and Accurate in **Options → General → Dictation model**. Each downloads once.
+- **Uses an NVIDIA graphics card automatically.** New **Processor for dictation** setting: *Auto* (GPU if there is one, otherwise CPU) or *CPU only*. A line underneath shows what it's actually running on.
+  - **Install GPU support** button: a one-time ~1 GB download of NVIDIA's CUDA libraries into the app's own Python. No admin rights, no system-wide CUDA install.
+  - The GPU is tested at startup (one second of silence). If it fails, or doesn't answer within 90 seconds, the app uses the CPU instead of hanging.
+  - The GPU uses 8-bit maths (`int8_float16`) first: about 4× faster than 16-bit on GTX 16xx cards, about the same on RTX cards, and half the graphics memory.
+  - Measured on a GTX 1660 Ti laptop with `large-v3-turbo`: ~1.2 s per dictation on the GPU, against ~20 s on the CPU.
+- **Fixed: dropped or swapped letters when typing.** Text is now inserted with Windows' `SendInput` in small blocks, so other keyboard tools (AutoHotkey, PowerToys) can't drop or reorder keys, and the keyboard layout doesn't matter. The old key-by-key typing is kept as a fallback.
+- **Speed test:** `run_benchmark.bat` times each stage (audio prep, silence check, encoder, full dictation, after idle) for every downloaded model on the GPU and CPU. It makes its own test speech with the read-aloud voice and saves `benchmark_results.txt`.
+- STATS lines and the startup log say which processor was used ("on GPU" / "on CPU").
+- Dictation is always set to English, since `large-v3-turbo` is multilingual and guessing the language misfires on short clips.
+
 ## 1.13.1
 - **Key tester** in **Options → Keys**: press your dictation key and it shows what Windows actually reported.
   - "F9 received – it IS reaching the app";

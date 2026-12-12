@@ -117,7 +117,7 @@ import wave
 from pathlib import Path
 
 APP_NAME = "Dictation & Read-Aloud Helper"
-APP_VERSION = "1.13.1"  # bump on every release; see CHANGELOG.md
+APP_VERSION = "1.14.0"  # bump on every release; see CHANGELOG.md
 APP_DIR = Path(__file__).resolve().parent
 CACHE_DIR = APP_DIR / ".cache"
 SETTINGS_FILE = APP_DIR / "settings.json"
@@ -169,7 +169,30 @@ def with_keys(text: str) -> str:
     return text.format(dictate=key_label("dictate"), read=key_label("read"), stop=key_label("stop"))
 
 # ---- Speech-to-text ----------------------------------------------------------
-WHISPER_MODELS = {"Fast (base.en)": "base.en", "Accurate (small.en)": "small.en"}
+WHISPER_MODELS = {
+    "Fast (base.en)": "base.en",
+    "Accurate (small.en)": "small.en",
+    "More accurate (medium.en)": "medium.en",
+    "Best (large-v3-turbo)": "large-v3-turbo",
+}
+MODEL_HINTS = {
+    "base.en": "  - quickest, least accurate (~140 MB)",
+    "small.en": "  - better in noise (~480 MB)",
+    "medium.en": "  - much better with jargon; slow without a GPU (~1.5 GB)",
+    "large-v3-turbo": "  - most accurate; best with an NVIDIA GPU (~1.6 GB)",
+}
+# Hugging Face repos for models that older faster-whisper versions don't know by name,
+# so they still download without upgrading faster-whisper.
+WHISPER_REPOS = {"large-v3-turbo": "mobiuslabsgmbh/faster-whisper-large-v3-turbo"}
+
+# ---- Processor (Options -> General) ----------------------------------------------
+COMPUTE_MODES = {
+    "auto": "Auto - use an NVIDIA graphics card if this PC has one",
+    "cpu": "CPU only",
+}
+DEFAULT_COMPUTE = "auto"
+COMPUTE = {"mode": DEFAULT_COMPUTE}   # current choice, read by load_whisper()
+GPU_STATUS = {"text": "not checked yet"}  # shown in Options
 DEFAULT_WHISPER_MODEL = "base.en"
 SAMPLE_RATE = 16000              # Whisper expects 16 kHz mono
 MIN_RECORD_SECONDS = 0.3         # ignore accidental taps
@@ -319,6 +342,7 @@ class Settings:
         self.auto_pin_done = False  # tray icon auto-pinned once (Windows 11)
         self.check_updates_on_start = False  # off: the app stays fully offline
         self.cpu_mode = DEFAULT_CPU_MODE
+        self.compute = DEFAULT_COMPUTE   # "auto" = NVIDIA GPU when available, else CPU
         self.file_model = "dictation"    # "dictation" = same model as dictation, or a model name
         self.file_timestamps = False
         self.file_open_when_done = True
@@ -338,6 +362,11 @@ class Settings:
     def validate(self):
         if self.cpu_mode not in CPU_MODES:
             self.cpu_mode = DEFAULT_CPU_MODE
+        if self.compute not in COMPUTE_MODES:
+            self.compute = DEFAULT_COMPUTE
+        COMPUTE["mode"] = self.compute
+        if self.whisper_model not in WHISPER_MODELS.values():
+            self.whisper_model = DEFAULT_WHISPER_MODEL
         if self.file_model not in ("dictation", *WHISPER_MODELS.values()):
             self.file_model = "dictation"
 
@@ -469,7 +498,81 @@ def wait_for_modifiers_released(timeout: float = 1.5) -> None:
         time.sleep(0.02)
 
 
+if IS_WINDOWS:
+    from ctypes import wintypes
+
+    class _KEYBDINPUT(ctypes.Structure):
+        _fields_ = [("wVk", wintypes.WORD), ("wScan", wintypes.WORD),
+                    ("dwFlags", wintypes.DWORD), ("time", wintypes.DWORD),
+                    ("dwExtraInfo", ctypes.c_size_t)]
+
+    class _MOUSEINPUT(ctypes.Structure):
+        _fields_ = [("dx", wintypes.LONG), ("dy", wintypes.LONG),
+                    ("mouseData", wintypes.DWORD), ("dwFlags", wintypes.DWORD),
+                    ("time", wintypes.DWORD), ("dwExtraInfo", ctypes.c_size_t)]
+
+    class _HARDWAREINPUT(ctypes.Structure):
+        _fields_ = [("uMsg", wintypes.DWORD), ("wParamL", wintypes.WORD),
+                    ("wParamH", wintypes.WORD)]
+
+    class _INPUTUNION(ctypes.Union):
+        _fields_ = [("ki", _KEYBDINPUT), ("mi", _MOUSEINPUT), ("hi", _HARDWAREINPUT)]
+
+    class _INPUT(ctypes.Structure):
+        _fields_ = [("type", wintypes.DWORD), ("u", _INPUTUNION)]
+
+    _SendInput = ctypes.windll.user32.SendInput
+    _SendInput.argtypes = (wintypes.UINT, ctypes.POINTER(_INPUT), ctypes.c_int)
+    _SendInput.restype = wintypes.UINT
+
+TYPE_CHUNK = 24  # characters per SendInput call
+
+
+def _send_unicode(text: str) -> bool:
+    """Type text with SendInput + KEYEVENTF_UNICODE. Each chunk goes into the input
+    queue in one call, so other keyboard hooks (AutoHotkey, PowerToys...) can't drop
+    or reorder letters, and the keyboard layout doesn't matter."""
+    INPUT_KEYBOARD, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE = 1, 0x2, 0x4
+    VK_RETURN, VK_TAB = 0x0D, 0x09
+    units = []  # (vk, scan) pairs; UTF-16 code units, so emoji etc. work too
+    for ch in text.replace("\r\n", "\n"):
+        if ch == "\n":
+            units.append((VK_RETURN, 0))
+        elif ch == "\t":
+            units.append((VK_TAB, 0))
+        else:
+            data = ch.encode("utf-16-le")
+            for i in range(0, len(data), 2):
+                units.append((0, int.from_bytes(data[i:i + 2], "little")))
+    for start in range(0, len(units), TYPE_CHUNK):
+        events = []
+        for vk, scan in units[start:start + TYPE_CHUNK]:
+            flags = 0 if vk else KEYEVENTF_UNICODE
+            for up in (0, KEYEVENTF_KEYUP):
+                event = _INPUT(type=INPUT_KEYBOARD)
+                event.u.ki = _KEYBDINPUT(wVk=vk, wScan=scan, dwFlags=flags | up,
+                                         time=0, dwExtraInfo=0)
+                events.append(event)
+        array = (_INPUT * len(events))(*events)
+        sent = _SendInput(len(events), array, ctypes.sizeof(_INPUT))
+        if sent != len(events):
+            if start == 0 and sent == 0:
+                return False  # nothing typed yet: safe to fall back
+            log.warning("SendInput typed only part of the text (%d of %d events)",
+                        sent, len(events))
+            return True  # don't retype what already went in
+        time.sleep(0.015)  # let the app catch up between chunks
+    return True
+
+
 def type_text(text: str) -> None:
+    if IS_WINDOWS:
+        try:
+            if _send_unicode(text):
+                return
+            log.warning("SendInput was blocked; typing key by key instead")
+        except Exception as exc:
+            log.warning("SendInput failed (%s); typing key by key instead", exc)
     for ch in text:
         _kb.type(ch)
         time.sleep(0.004)  # tiny gap so busy apps (Word, Teams) don't drop keys
@@ -673,9 +776,110 @@ def download_file(url: str, dest: Path) -> None:
     tmp.replace(dest)  # atomic: a half-finished download never looks complete
 
 
-def load_whisper(model_name: str, threads: int = 0):
+_CUDA_DLLS_ADDED = False
+
+
+def _add_cuda_dll_dirs() -> None:
+    """'Install GPU support' puts NVIDIA's cuBLAS / cuDNN DLLs in
+    site-packages\\nvidia\\<lib>\\bin. Make them findable by CTranslate2."""
+    global _CUDA_DLLS_ADDED
+    if _CUDA_DLLS_ADDED or not IS_WINDOWS:
+        return
+    for entry in list(sys.path):
+        base = Path(entry or ".") / "nvidia"
+        if not base.is_dir():
+            continue
+        for bin_dir in base.glob("*/bin"):
+            try:
+                os.add_dll_directory(str(bin_dir))
+            except Exception:
+                pass
+            os.environ["PATH"] = str(bin_dir) + os.pathsep + os.environ.get("PATH", "")
+            _CUDA_DLLS_ADDED = True
+
+
+def gpu_available() -> bool:
+    """True if CTranslate2 can see an NVIDIA (CUDA) graphics card. Checked in a
+    helper thread with a time limit, so a driver problem can't freeze startup."""
+    found = {}
+
+    def check():
+        try:
+            import ctranslate2
+            found["n"] = ctranslate2.get_cuda_device_count()
+        except Exception as exc:
+            log.info("GPU check failed: %s", exc)
+
+    worker = threading.Thread(target=check, name="gpu-check", daemon=True)
+    worker.start()
+    worker.join(20)
+    if worker.is_alive():
+        log.warning("GPU check didn't answer in 20s - using the CPU")
+        GPU_BROKEN["hung"] = True
+        return False
+    return found.get("n", 0) > 0
+
+
+GPU_BROKEN = {"hung": False}
+GPU_TIMEOUT_S = 90  # loading + a test run; a working GPU needs a few seconds
+
+
+def _try_gpu(WhisperModel, model_dir, model_name):
+    """Load and test the model on the GPU in a helper thread. Missing or mismatched
+    CUDA DLLs can make CTranslate2 hang instead of raising, so give up after
+    GPU_TIMEOUT_S and let the caller use the CPU."""
+    result = {}
+
+    def attempt():
+        problem = None
+        # int8_float16 first: about as fast as float16 on RTX cards, and ~4x faster on
+        # cards without tensor cores (GTX 16xx) - measured with --benchmark. It also
+        # uses half the graphics memory. Then float16, then plain int8 as fallbacks.
+        for compute_type in ("int8_float16", "float16", "int8"):
+            try:
+                log.info("GPU: loading %s (%s)...", model_name, compute_type)
+                model = WhisperModel(str(model_dir), device="cuda", compute_type=compute_type)
+                # Missing CUDA DLLs only show up on first use, so test it now
+                # (one second of silence) rather than failing on the first dictation.
+                log.info("GPU: test run...")
+                segments, _ = model.transcribe(np.zeros(SAMPLE_RATE, dtype=np.float32),
+                                               language="en", beam_size=1,
+                                               without_timestamps=True)
+                list(segments)
+                model.device_label = "GPU"
+                result["model"], result["type"] = model, compute_type
+                return
+            except Exception as exc:
+                problem = exc
+                log.info("GPU: %s failed: %s", compute_type, exc)
+        result["problem"] = problem
+
+    worker = threading.Thread(target=attempt, name="gpu-test", daemon=True)
+    worker.start()
+    worker.join(GPU_TIMEOUT_S)
+    if "model" in result:
+        GPU_STATUS["text"] = f"using the NVIDIA GPU ({result['type']})"
+        log.info("Whisper model %s running on the GPU (%s)", model_name, result["type"])
+        return result["model"]
+    if worker.is_alive():
+        GPU_BROKEN["hung"] = True
+        log.warning("GPU test didn't finish in %ds - probably missing CUDA libraries. "
+                    "Using the CPU for the rest of this session.", GPU_TIMEOUT_S)
+    else:
+        log.warning("GPU found but could not be used (%s) - falling back to the CPU",
+                    result.get("problem"))
+    GPU_STATUS["text"] = ("NVIDIA card found but GPU support isn't working - using the "
+                          "CPU. Click 'Install GPU support', then restart the helper.")
+    return None
+
+
+def load_whisper(model_name: str, threads: int = 0, compute: str = None):
+    """Loads a Whisper model on the NVIDIA GPU when allowed and working, otherwise
+    on the CPU. The returned model has a .device_label of "GPU" or "CPU"."""
     from faster_whisper import WhisperModel
     from faster_whisper.utils import download_model
+
+    compute = compute or COMPUTE["mode"]
 
     # Download into a plain folder (.cache\whisper\base.en\model.bin) rather than the
     # Hugging Face cache layout, whose deep "models--.../snapshots/<hash>" paths can
@@ -684,9 +888,28 @@ def load_whisper(model_name: str, threads: int = 0):
     needed = ("config.json", "model.bin", "tokenizer.json")
     if not all((model_dir / f).exists() for f in needed):
         log.info("Whisper model '%s' not cached yet - downloading (one time)...", model_name)
-        download_model(model_name, output_dir=str(model_dir))
-    return WhisperModel(str(model_dir), device="cpu", compute_type="int8",
-                        cpu_threads=threads or cpu_threads("full"))
+        download_model(WHISPER_REPOS.get(model_name, model_name), output_dir=str(model_dir))
+
+    if compute != "cpu":
+        log.info("Checking for an NVIDIA GPU...")
+        if GPU_BROKEN["hung"]:
+            GPU_STATUS["text"] = "GPU didn't respond earlier - using the CPU until restart"
+        elif not gpu_available():
+            GPU_STATUS["text"] = ("GPU didn't respond - using the CPU until restart"
+                                  if GPU_BROKEN["hung"] else
+                                  "no NVIDIA graphics card found - using the CPU")
+        else:
+            _add_cuda_dll_dirs()
+            model = _try_gpu(WhisperModel, model_dir, model_name)
+            if model is not None:
+                return model
+    else:
+        GPU_STATUS["text"] = "set to CPU only"
+
+    model = WhisperModel(str(model_dir), device="cpu", compute_type="int8",
+                         cpu_threads=threads or cpu_threads("full"))
+    model.device_label = "CPU"
+    return model
 
 
 def load_kokoro(threads: int = 0):
@@ -783,7 +1006,8 @@ def check_model_updates(whisper_model: str) -> dict:
     try:
         from faster_whisper.utils import _MODELS
         from huggingface_hub import HfApi
-        latest = HfApi().model_info(_MODELS[whisper_model], timeout=15).sha
+        latest = HfApi().model_info(WHISPER_REPOS.get(whisper_model) or _MODELS[whisper_model],
+                                     timeout=15).sha
         local = whisper_local_revision(whisper_model)
         if local and latest and local != latest:
             result["whisper_update"] = result["anything_new"] = True
@@ -837,7 +1061,7 @@ def update_whisper_model(model_name: str) -> None:
     old = CACHE_DIR / "whisper" / (model_name + ".old")
     for d in (fresh, old):
         shutil.rmtree(d, ignore_errors=True)
-    download_model(model_name, output_dir=str(fresh))
+    download_model(WHISPER_REPOS.get(model_name, model_name), output_dir=str(fresh))
     if final.exists():
         final.rename(old)
     try:
@@ -1641,12 +1865,13 @@ class FileTranscriber:
         st = self.app.settings
         name = st.whisper_model if st.file_model == "dictation" else st.file_model
         threads = cpu_threads(st.cpu_mode)
-        if self._model is None or self._model[:2] != (name, threads):
+        tag = (threads, st.compute)
+        if self._model is None or self._model[:2] != (name, tag):
             if not (CACHE_DIR / "whisper" / name / "model.bin").exists():
                 self._progress(f"Downloading the {name} model (one time)...")
             else:
                 self._progress(f"Loading the {name} model...")
-            self._model = (name, threads, load_whisper(name, threads))
+            self._model = (name, tag, load_whisper(name, threads))
         return self._model[0], self._model[2]
 
     def _progress(self, text, show_bubble=True):
@@ -1666,7 +1891,7 @@ class FileTranscriber:
         audio = decode_audio_file(path)  # WAV, M4A, MP3, OGG, FLAC, MP4, ...
         segments, info = model.transcribe(
             audio,
-            language="en" if name.endswith(".en") else None,
+            language="en",
             beam_size=beam_size(st.cpu_mode),
             vad_filter=True,
             vad_parameters={"min_silence_duration_ms": 500},
@@ -1830,10 +2055,29 @@ class OptionsWindow:
         box.pack(fill="x", pady=8)
         self.v_model = tk.StringVar()
         for label, value in WHISPER_MODELS.items():
-            hint = "  - quicker" if value == "base.en" else "  - more accurate, better in noise"
-            ttk.Radiobutton(box, text=label + hint, value=value, variable=self.v_model,
+            ttk.Radiobutton(box, text=label + MODEL_HINTS.get(value, ""), value=value,
+                            variable=self.v_model,
                             command=lambda: app._set_setting("whisper_model", self.v_model.get())
                             ).pack(anchor="w")
+        ttk.Label(box, wraplength=440, justify="left", foreground="#555555", text=(
+            "Bigger models download once (needs internet the first time). Watch the STATS "
+            "lines in the log: if 'x real-time' is well under 1, you can afford a bigger model."
+        )).pack(anchor="w", pady=(4, 0))
+
+        box = ttk.LabelFrame(f, text="Processor for dictation", padding=8)
+        box.pack(fill="x", pady=8)
+        self.v_compute = tk.StringVar()
+        for value, label in COMPUTE_MODES.items():
+            ttk.Radiobutton(box, text=label, value=value, variable=self.v_compute,
+                            command=lambda: app._set_setting("compute", self.v_compute.get())
+                            ).pack(anchor="w")
+        self.v_device = tk.StringVar()
+        ttk.Label(box, textvariable=self.v_device, wraplength=440, justify="left",
+                  foreground="#555555").pack(anchor="w", pady=(4, 0))
+        ttk.Button(box, text="Install GPU support (NVIDIA only, one-time ~1 GB download)",
+                   command=lambda: threading.Thread(target=app._install_gpu_support,
+                                                    name="gpu-install", daemon=True).start()
+                   ).pack(anchor="w", pady=(6, 0))
 
     def _mic_tab(self, tabs):
         tk, ttk = self.tk, self.ttk
@@ -2068,14 +2312,12 @@ class OptionsWindow:
         box = ttk.LabelFrame(f, text="Model for recordings", padding=8)
         box.pack(fill="x")
         self.v_file_model = tk.StringVar()
-        for label, value in (("Same as dictation", "dictation"),
-                             ("Fast (base.en)", "base.en"),
-                             ("Accurate (small.en) - best for long or noisy recordings", "small.en")):
+        for label, value in (("Same as dictation", "dictation"), *WHISPER_MODELS.items()):
             ttk.Radiobutton(box, text=label, value=value, variable=self.v_file_model,
                             command=lambda: app._set_setting("file_model", self.v_file_model.get())
                             ).pack(anchor="w")
-        ttk.Label(box, foreground="#555555", text="Accurate is about 3x slower and downloads "
-                  "once (~480 MB, needs internet the first time).").pack(anchor="w", pady=(4, 0))
+        ttk.Label(box, foreground="#555555", text="Bigger models are slower but more accurate, "
+                  "and download once (needs internet the first time).").pack(anchor="w", pady=(4, 0))
         self.v_stamps = tk.BooleanVar()
         ttk.Checkbutton(f, text="Add timestamps, e.g. [02:15], at the start of each paragraph",
                         variable=self.v_stamps,
@@ -2160,6 +2402,10 @@ class OptionsWindow:
         self.v_model.set(st.whisper_model)
         self.v_autoupdate.set(bool(st.check_updates_on_start))
         self.v_cpu.set(st.cpu_mode)
+        self.v_compute.set(st.compute)
+        stt = self.app.stt
+        running = f"{st.whisper_model} on the {stt.device_label}" if stt is not None else "loading"
+        self.v_device.set(f"Now: {running} - {GPU_STATUS['text']}")
         self.v_file_model.set(st.file_model)
         self.v_stamps.set(bool(st.file_timestamps))
         self.v_open.set(bool(st.file_open_when_done))
@@ -2523,6 +2769,10 @@ class App:
         Item, Menu = pystray.MenuItem, pystray.Menu
         return [
             Item("Dictation model", Menu(lambda: choice_items("whisper_model", WHISPER_MODELS.items()))),
+            Item("Processor", Menu(lambda: choice_items(
+                "compute", [(label, value) for value, label in COMPUTE_MODES.items()]))),
+            Item("Install GPU support", lambda icon, item: threading.Thread(
+                target=self._install_gpu_support, name="gpu-install", daemon=True).start()),
             Item("Keys", Menu(lambda: self._key_menu_items())),
             Item("Insert dictated text by", Menu(lambda: choice_items("output_mode", [
                 ("Typing (works in most apps)", "type"),
@@ -2563,7 +2813,9 @@ class App:
         if key == "cpu_mode" and value != old:
             apply_cpu_priority(value)
             threading.Thread(target=self._reload_for_cpu_mode, name="model-loader", daemon=True).start()
-        if key == "whisper_model" and value != old:
+        if key == "compute":
+            COMPUTE["mode"] = value
+        if key in ("whisper_model", "compute") and value != old:
             threading.Thread(target=self._reload_whisper, name="model-loader", daemon=True).start()
         if key == "show_bubble":
             self.bubble.enabled = bool(value)
@@ -2844,8 +3096,9 @@ class App:
             if self.settings.voice not in self.tts.get_voices():
                 self.settings.voice = DEFAULT_VOICE
             self.tts.create("Ready.", voice=self.settings.voice, speed=1.0, lang="en-us")  # warm-up
-            log.info("STATS startup | dictation model %s loaded in %.1fs | read-aloud voice loaded "
-                     "in %.1fs", self.settings.whisper_model, stt_s, time.perf_counter() - tic)
+            log.info("STATS startup | dictation model %s on the %s loaded in %.1fs | read-aloud "
+                     "voice loaded in %.1fs", self.settings.whisper_model, self.stt.device_label,
+                     stt_s, time.perf_counter() - tic)
             self.set_state("idle")
             chime("success")
             self.flash(with_keys("Ready - hold {dictate} to dictate, {read} to read"))
@@ -2889,12 +3142,54 @@ class App:
             log.exception("Could not apply the CPU setting")
             self.flash("Couldn't apply the CPU setting - see the log", "error")
 
+    def _install_gpu_support(self):
+        """Downloads NVIDIA's CUDA 12 cuBLAS + cuDNN 9 libraries into this app's Python
+        (pip wheels, no admin rights, no system-wide CUDA install)."""
+        if not gpu_available():
+            message_box("No NVIDIA graphics card was found on this PC, so GPU support "
+                        "won't help here. The app will keep using the CPU.")
+            return
+        if not message_box("This downloads NVIDIA's CUDA libraries (about 1 GB) into this "
+                           "app's Python, one time. It needs internet and takes a few "
+                           "minutes.\n\nContinue?", yes_no=True):
+            return
+        self.flash("Installing GPU support - this takes a few minutes...")
+        base = [sys.executable, "-m", "pip", "install", "--disable-pip-version-check",
+                "--prefer-binary", "nvidia-cublas-cu12", "nvidia-cudnn-cu12==9.*"]
+        attempts = [base]
+        if sys.prefix == sys.base_prefix and not sys.flags.no_user_site:
+            attempts.append(base + ["--user"])
+        no_window = 0x08000000 if IS_WINDOWS else 0  # CREATE_NO_WINDOW
+        ok = False
+        for cmd in attempts:
+            result = subprocess.run(cmd, capture_output=True, text=True, creationflags=no_window)
+            log.info("GPU support install (%s): exit %d\n%s", " ".join(cmd[3:]),
+                     result.returncode, (result.stdout + result.stderr)[-2000:])
+            if result.returncode == 0:
+                ok = True
+                break
+        if not ok:
+            message_box("Installing GPU support failed - see dictation_app.log. A work PC "
+                        "may block the download; the app keeps working on the CPU.")
+            return
+        global _CUDA_DLLS_ADDED
+        _CUDA_DLLS_ADDED = False
+        self._reload_whisper()
+        where = self.stt.device_label if self.stt is not None else "CPU"
+        if where == "GPU":
+            message_box("GPU support installed. Dictation is now running on your NVIDIA GPU.")
+        else:
+            message_box("GPU support installed, but the GPU isn't being used yet. Quit the "
+                        "helper and start it again.")
+
     def _reload_whisper(self):
         try:
             self.set_state("loading")
             model = load_whisper(self.settings.whisper_model, cpu_threads(self.settings.cpu_mode))
             self.stt = model
-            log.info("Switched dictation model to %s", self.settings.whisper_model)
+            log.info("Switched dictation model to %s on the %s", self.settings.whisper_model,
+                     model.device_label)
+            self.flash(f"Dictation: {self.settings.whisper_model} on the {model.device_label}")
         except Exception as exc:
             log.exception("Model switch failed")
             self.notify(f"Could not load {self.settings.whisper_model}: {exc}")
@@ -3130,7 +3425,8 @@ class App:
                     done = time.perf_counter()
                     self.stats.dictation(audio.size / SAMPLE_RATE, started - released_at,
                                          transcribed - started, done - transcribed,
-                                         done - released_at, text, self.settings.whisper_model)
+                                         done - released_at, text,
+                                         f"{self.settings.whisper_model} on {self.stt.device_label}")
                 elif text is None:
                     chime("error")
                     self.flash("No sound from mic - check the tray menu", "error")
@@ -3152,10 +3448,9 @@ class App:
         if float(np.max(np.abs(audio))) < 0.002:
             log.info("Recording is silent - is the right microphone selected / unmuted?")
             return None
-        model_name = self.settings.whisper_model
         segments, _info = self.stt.transcribe(
             audio,
-            language="en" if model_name.endswith(".en") else None,
+            language="en",
             beam_size=beam_size(self.settings.cpu_mode),
             vad_filter=True,                       # drops silence -> fewer hallucinations
             vad_parameters={"min_silence_duration_ms": 500},
@@ -3188,7 +3483,7 @@ def download_models_only() -> int:
     try:
         for name in dict.fromkeys([DEFAULT_WHISPER_MODEL] + names):
             log.info("Preparing dictation model %s ...", name)
-            load_whisper(name)
+            load_whisper(name, compute="cpu")  # only fetching the files
         log.info("Preparing read-aloud voice ...")
         load_kokoro()
     except Exception:
@@ -3198,9 +3493,154 @@ def download_models_only() -> int:
     return 0
 
 
+def run_benchmark() -> int:
+    """`python dictation_app_v1.12.py --benchmark`: times each stage of a dictation
+    for every downloaded model on the GPU (and the small models on the CPU), using
+    test speech made with the read-aloud voice. Writes benchmark_results.txt."""
+    from faster_whisper import WhisperModel
+    from faster_whisper.audio import pad_or_trim
+    from faster_whisper.vad import VadOptions, get_speech_timestamps
+
+    lines = []
+
+    def out(text=""):
+        print(text, flush=True)
+        lines.append(text)
+        log.info("BENCH %s", text)
+
+    def median(values):
+        values = sorted(values)
+        return values[len(values) // 2]
+
+    def timed(fn, repeats=3):
+        results = []
+        for _ in range(repeats):
+            tic = time.perf_counter()
+            fn()
+            results.append(time.perf_counter() - tic)
+        return median(results)
+
+    out(f"{APP_NAME} v{APP_VERSION} - speed test, {time.strftime('%d %b %Y %H:%M')}")
+    no_window = 0x08000000 if IS_WINDOWS else 0
+    try:
+        smi = subprocess.run(
+            ["nvidia-smi", "--query-gpu=name,memory.total,driver_version,pstate,clocks.sm,"
+             "clocks.max.sm,power.limit", "--format=csv"],
+            capture_output=True, text=True, timeout=20, creationflags=no_window)
+        for row in smi.stdout.strip().splitlines():
+            out("GPU  " + row)
+    except Exception as exc:
+        out(f"GPU  nvidia-smi not available ({exc})")
+    out(f"CPU  {os.cpu_count()} logical cores")
+    out()
+
+    out("Making test speech with the read-aloud voice...")
+    tts = load_kokoro()
+    clips = {}
+    for name, text in (
+            ("short", "Please book the meeting room for Thursday afternoon."),
+            ("long", "The steering rack prototype passed its durability test, but the "
+                     "bracket stiffness is still lower than we wanted, so I'd like to "
+                     "review the finite element results with the team next week.")):
+        audio, rate = tts.create(text, voice=DEFAULT_VOICE, speed=1.0, lang="en-us")
+        clips[name] = resample(np.asarray(audio, dtype=np.float32), rate, SAMPLE_RATE)
+    for name, clip in clips.items():
+        out(f"  {name} clip: {clip.size / SAMPLE_RATE:.1f}s of speech")
+    del tts
+    prompt = Vocabulary(VOCAB_FILE).prompt()
+    out()
+
+    gpu = gpu_available()
+    if gpu:
+        _add_cuda_dll_dirs()
+    cached = [m for m in WHISPER_MODELS.values()
+              if (CACHE_DIR / "whisper" / m / "model.bin").exists()]
+    configs = []
+    for name in cached:
+        if gpu:
+            configs.append((name, "cuda", "float16"))
+            if name.startswith(("large", "medium")):
+                configs.append((name, "cuda", "int8_float16"))
+        if name in ("base.en", "small.en"):
+            configs.append((name, "cpu", "int8"))
+    out(f"Models downloaded: {', '.join(cached)}.  GPU usable: {'yes' if gpu else 'no'}")
+    out("Times are medians of 3 runs, in seconds. 'Dictation' uses the app's real settings.")
+    out()
+
+    table = []
+    for name, device, compute_type in configs:
+        where = "GPU" if device == "cuda" else "CPU"
+        label = f"{name} {where} {compute_type}"
+        out(f"--- {label} ---")
+        try:
+            tic = time.perf_counter()
+            if device == "cuda":
+                model = WhisperModel(str(CACHE_DIR / "whisper" / name), device="cuda",
+                                     compute_type=compute_type)
+            else:
+                model = WhisperModel(str(CACHE_DIR / "whisper" / name), device="cpu",
+                                     compute_type=compute_type, cpu_threads=cpu_threads("full"))
+            out(f"  load {time.perf_counter() - tic:.1f}s")
+
+            def dictate(clip, beam=5, vad=True):
+                segments, _ = model.transcribe(
+                    clip, language="en", beam_size=beam, vad_filter=vad,
+                    vad_parameters={"min_silence_duration_ms": 500},
+                    condition_on_previous_text=False, without_timestamps=True,
+                    initial_prompt=prompt)
+                return " ".join(s.text.strip() for s in segments)
+
+            dictate(clips["short"])  # warm-up: first call sets up the engine
+            short = clips["short"]
+            feats = model.feature_extractor(short)
+            t_feat = timed(lambda: model.feature_extractor(short))
+            t_vad = timed(lambda: get_speech_timestamps(short, VadOptions(
+                min_silence_duration_ms=500)))
+            padded = pad_or_trim(feats)
+            t_enc = timed(lambda: model.encode(padded))
+            t_short = timed(lambda: dictate(short))
+            t_long = timed(lambda: dictate(clips["long"]))
+            t_beam1 = timed(lambda: dictate(short, beam=1))
+            text = dictate(clips["long"])
+            out(f"  audio prep {t_feat:.2f} | silence check (VAD) {t_vad:.2f} | "
+                f"encoder (always a 30s window) {t_enc:.2f}")
+            out(f"  dictation: short {t_short:.2f} | long {t_long:.2f} | "
+                f"short with quick decoding (beam 1) {t_beam1:.2f}")
+            t_idle = None
+            if device == "cuda":
+                time.sleep(15)  # let the card drop to its idle clocks, like between dictations
+                t_idle = timed(lambda: dictate(short), repeats=1)
+                out(f"  short after 15s idle: {t_idle:.2f}")
+            out(f"  heard: {text}")
+            table.append((label, t_enc, t_short, t_long, t_beam1, t_idle))
+            model = None
+        except Exception as exc:
+            out(f"  failed: {exc}")
+        out()
+
+    out("SUMMARY (seconds; lower is better)")
+    out(f"{'model / processor':34}{'encoder':>9}{'short':>8}{'long':>8}{'beam 1':>8}{'idle':>7}")
+    for label, t_enc, t_short, t_long, t_beam1, t_idle in table:
+        idle = f"{t_idle:7.2f}" if t_idle is not None else "      -"
+        out(f"{label:34}{t_enc:9.2f}{t_short:8.2f}{t_long:8.2f}{t_beam1:8.2f}{idle}")
+
+    results = APP_DIR / "benchmark_results.txt"
+    results.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    out()
+    out(f"Saved to {results}")
+    if IS_WINDOWS:
+        try:
+            os.startfile(str(results))
+        except Exception:
+            pass
+    return 0
+
+
 def main():
     if "--download-models" in sys.argv:
         sys.exit(download_models_only())
+    if "--benchmark" in sys.argv:
+        sys.exit(run_benchmark())
     if IS_WINDOWS:
         try:
             ctypes.windll.shcore.SetProcessDpiAwareness(1)

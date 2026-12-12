@@ -1,6 +1,8 @@
 # Installed automatically by dictation_app.py on first run.
 # Listed here for reference / manual installs:  python -m pip install -r requirements.txt
 faster-whisper>=1.0.0
+# Optional, NVIDIA GPU only (Options -> General -> Install GPU support does this):
+#   nvidia-cublas-cu12  nvidia-cudnn-cu12==9.*
 kokoro-onnx>=0.4.0
 sounddevice>=0.4.6
 numpy
