@@ -33,6 +33,7 @@ An offline dictation (speech-to-text) and read-aloud (text-to-speech) tool for W
 
 | Tab | What's there |
 |---|---|
+| **Speed test** | Run / Stop / Copy results: times each stage of a dictation for every downloaded model on the GPU and CPU |
 | **General** | Show the status bubble · insert dictated text by Typing or Pasting · **CPU usage** (Full speed / Balanced / Gentle) · dictation model (Fast `base.en` / Accurate `small.en` / More accurate `medium.en` / Best `large-v3-turbo`) · **Processor** (Auto = NVIDIA GPU if present / CPU only) · **Install GPU support** |
 | **Recordings** | Transcribe audio files (WAV, M4A, MP3, MP4...) to `.txt` · model for recordings · timestamps · progress and Stop |
 | **History** | Your last 20 dictations with their full text · copy selected (including any edits made in the box) · copy last · clear |
@@ -84,7 +85,7 @@ On a PC with an NVIDIA graphics card, the big models become practical. With *Pro
 
 The GPU runs in 8-bit (`int8_float16`), which was about 4× faster than 16-bit on a GTX 1660 Ti and is about the same on RTX cards. If the card or its libraries don't work, the app falls back to the CPU within 90 seconds rather than hanging. Work PCs may block the download; everything still works on the CPU.
 
-**Speed test:** quit the helper, then run `run_benchmark.bat`. It times each stage for every downloaded model on the GPU and CPU using test speech from the read-aloud voice, and saves `benchmark_results.txt`. Whisper always processes a fixed 30-second window, so the "encoder" time is a fixed cost per dictation, however short.
+**Speed test:** **Options → Speed test → Run speed test** shows results live in the tab, or quit the helper and run `run_benchmark.bat`. It times each stage for every downloaded model on the GPU and CPU using test speech from the read-aloud voice, and saves `benchmark_results.txt`. Whisper always processes a fixed 30-second window, so the "encoder" time is a fixed cost per dictation, however short.
 
 | Model | Size | Best for |
 |---|---|---|

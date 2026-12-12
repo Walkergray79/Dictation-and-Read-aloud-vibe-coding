@@ -2,6 +2,11 @@
 
 The version number is shown in the tray icon's tooltip and in **About** in the tray menu. About also copies the details to the clipboard, ready to paste into an email or chat.
 
+## 1.14.1
+- **Fixed: read-aloud (F10) said "Nothing selected" even when text was highlighted**, and **pasting mode didn't paste**. This was a bug in 1.14.0: the new typing code changed a Windows function that the keyboard library also uses for Ctrl+C and Ctrl+V. The typing code now has its own private copy. When the copy failed, read-aloud fell back to whatever was already on the clipboard, which is why it sometimes read the wrong text.
+- Read-aloud now tries Ctrl+C a second time if the app didn't copy on the first, and logs which window copied nothing.
+- **Speed test in Options:** a new **Speed test** tab with **Run speed test** / **Stop** / **Copy results**. Results appear live in the tab, with no console window needed. It uses the already-loaded voice, and dictation keeps working (slower) while it runs. `run_benchmark.bat` still works too.
+
 ## 1.14.0
 - **Bigger, more accurate dictation models:** *More accurate (`medium.en`)* and *Best (`large-v3-turbo`)* join Fast and Accurate in **Options → General → Dictation model**. Each downloads once.
 - **Uses an NVIDIA graphics card automatically.** New **Processor for dictation** setting: *Auto* (GPU if there is one, otherwise CPU) or *CPU only*. A line underneath shows what it's actually running on.
